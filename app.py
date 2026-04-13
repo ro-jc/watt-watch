@@ -20,7 +20,11 @@ st.title("⚡ Electricity Consumption Analytics")
 @st.cache_data
 def load_data():
     conn = sqlite3.connect("meter_data.db")
-    df = pd.read_sql_query("SELECT timestamp, reading, state FROM readings ORDER BY timestamp ASC", conn)
+    try:
+        df = pd.read_sql_query("SELECT * FROM readings ORDER BY timestamp ASC", conn)
+    except sqlite3.OperationalError:
+        df = pd.DataFrame()
+
     conn.close()
     
     if df.empty:
@@ -167,3 +171,43 @@ fig_bar.update_xaxes(showgrid=False)
 fig_bar.update_yaxes(showgrid=True, gridcolor='rgba(128, 128, 128, 0.2)')
 
 st.plotly_chart(fig_bar, use_container_width=True)
+
+# --- BOTTOM ROW: The Investigator (Audit Trail) ---
+st.markdown("---")
+st.subheader("🕵️ Data Audit & Verification")
+st.markdown("Did the AI hallucinate a massive spike? Check the raw YOLO crops to verify the actual meter.")
+
+# Create an expander so it doesn't clutter the main dashboard unless you need it
+with st.expander("Open Data Investigator"):
+    
+    # Sort by highest burn rate to float the most suspicious anomalies to the top
+    audit_df = df.sort_values(by='burn_rate', ascending=False).copy()
+    
+    # We don't want to load thousands of images at once, so we paginate or limit
+    top_anomalies = audit_df.head(10)
+    
+    if 'image_file' not in top_anomalies.columns:
+        st.warning("Image auditing requires the updated database schema. Please re-run process_meters.py.")
+    else:
+        for index, row in top_anomalies.iterrows():
+            col_data, col_img = st.columns([1, 2])
+            
+            with col_data:
+                st.markdown(f"**Date:** {row['timestamp'].strftime('%b %d, %Y - %I:%M %p')}")
+                st.markdown(f"**State:** {row['state']}")
+                st.markdown(f"**Reading:** `{row['reading']}` kWh")
+                
+                if row['burn_rate'] > 0:
+                    st.error(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
+                else:
+                    st.success(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
+                    
+            with col_img:
+                try:
+                    # Construct the path to the crop folder
+                    img_path = f"./meter_crops/{row['image_file']}"
+                    st.image(img_path, width=400)
+                except Exception as e:
+                    st.caption("Crop image not found on disk.")
+            
+            st.divider()

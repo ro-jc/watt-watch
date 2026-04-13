@@ -20,6 +20,9 @@ IMAGE_DIR = "./meter_photos"
 DB_PATH = "meter_data.db"
 YOLO_MODEL_PATH = "./runs/detect/train/weights/best.pt"
 CNN_MODEL_PATH = "./meter_cnn.pth"
+CROP_DIR = "./meter_crops"
+if not os.path.exists(CROP_DIR):
+    os.makedirs(CROP_DIR)
 
 # Preprocessing & Slicing parameters (From your tuner)
 UPSCALE = 1
@@ -75,7 +78,8 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT UNIQUE,
             reading REAL,
-            state TEXT
+            state TEXT,
+            image_file TEXT
         )
     ''')
     conn.commit()
@@ -138,7 +142,7 @@ def extract_reading(image_path):
     # 1. YOLO Detect
     results = yolo_model(img, verbose=False)
     if len(results[0].boxes) == 0:
-        return None
+        return None, None
         
     x1, y1, x2, y2 = map(int, results[0].boxes[0].xyxy[0])
     crop = img[max(0, y1-2):min(img.shape[0], y2+2), max(0, x1-2):min(img.shape[1], x2+2)]
@@ -173,13 +177,11 @@ def extract_reading(image_path):
             if pred_class != 'Blank':
                 predicted_digits.append(pred_class)
 
-    # 4. Format Output (Assuming 1 decimal place at the end)
-    if len(predicted_digits) > 1:
-        # Insert decimal point before the last digit
-        predicted_digits.insert(-1, '.')
+    # 4. Format Output
+    if len(predicted_digits) > 0:
         raw_string = "".join(predicted_digits)
-        return raw_string
-    return None
+        return raw_string, crop
+    return None, crop
 
 # --- 6. Execution Loop ---
 def process_directory(conn):
@@ -197,22 +199,28 @@ def process_directory(conn):
             filepath = os.path.join(IMAGE_DIR, filename)
             
             timestamp_str = get_photo_timestamp(filepath)
-            raw_reading = extract_reading(filepath)
+            raw_reading, crop_img = extract_reading(filepath)
             
             if raw_reading is not None:
                 final_reading = resolve_reading(raw_reading, last_known_reading)
-                current_state = "Leave" if last_state == "Enter" else "Enter"
-                # Parse the ISO timestamp back into a datetime object to check the hour
-                dt_obj = datetime.fromisoformat(timestamp_str)
 
                 # If photo is taken between 4:00 AM and 12:59 PM -> Leave (Start Phantom Burn)
                 # Otherwise -> Enter (Start Active Burn)
+                dt_obj = datetime.fromisoformat(timestamp_str)
                 current_state = "Leave" if 4 <= dt_obj.hour <= 12 else "Enter"
+
+                # SAVE THE CROP FOR AUDITING
+                base_name = os.path.splitext(filename)[0]
+                crop_filename = f"crop_{base_name}.jpg"
+                crop_path = os.path.join(CROP_DIR, crop_filename)
+                
+                # Write the image to disk
+                cv2.imwrite(crop_path, crop_img)
                 
                 try:
                     cursor.execute(
-                        "INSERT INTO readings (timestamp, reading, state) VALUES (?, ?, ?)",
-                        (timestamp_str, final_reading, current_state)
+                        "INSERT INTO readings (timestamp, reading, state, image_file) VALUES (?, ?, ?, ?)",
+                        (timestamp_str, final_reading, current_state, crop_filename)
                     )
                     conn.commit()
                     print(f"✅ {filename}: {final_reading} kWh ({current_state})")
@@ -221,6 +229,9 @@ def process_directory(conn):
                 except sqlite3.IntegrityError:
                     pass
             else:
+                if crop_img is not None:
+                    fail_path = os.path.join(CROP_DIR, f"FAILED_{filename}.jpg")
+                    cv2.imwrite(fail_path, crop_img)
                 print(f"❌ Failed to process {filename}")
 
 if __name__ == "__main__":

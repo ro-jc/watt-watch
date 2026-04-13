@@ -202,6 +202,12 @@ def process_directory(conn):
             if raw_reading is not None:
                 final_reading = resolve_reading(raw_reading, last_known_reading)
                 current_state = "Leave" if last_state == "Enter" else "Enter"
+                # Parse the ISO timestamp back into a datetime object to check the hour
+                dt_obj = datetime.fromisoformat(timestamp_str)
+
+                # If photo is taken between 4:00 AM and 12:59 PM -> Leave (Start Phantom Burn)
+                # Otherwise -> Enter (Start Active Burn)
+                current_state = "Leave" if 4 <= dt_obj.hour <= 12 else "Enter"
                 
                 try:
                     cursor.execute(

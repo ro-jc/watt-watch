@@ -97,43 +97,6 @@ def get_photo_timestamp(image_path):
         pass
     return datetime.fromtimestamp(os.path.getmtime(image_path)).isoformat()
 
-def resolve_reading(raw_reading, last_known_reading):
-    """The Monotonic Nudge: Fixes single-digit hallucinations based on history."""
-    if last_known_reading is None:
-        return float(raw_reading)
-        
-    try:
-        new_val = float(raw_reading)
-    except ValueError:
-        return None
-
-    # Normal case: slightly higher than last reading
-    if last_known_reading <= new_val <= last_known_reading + 50:
-        return new_val
-        
-    # Anomaly Detected: CNN hallucinated a digit
-    print(f"  [Anomaly] Raw: {new_val} | Last: {last_known_reading}. Attempting correction...")
-    
-    # Convert both to strings of equal length to compare
-    old_str = f"{last_known_reading:07.1f}"
-    new_str = f"{new_val:07.1f}"
-    
-    corrected_str = list(new_str)
-    
-    # Assume the highest order digits (the ones that rarely change) should match the old reading
-    for i in range(len(old_str) - 3): 
-        if new_str[i] != old_str[i]:
-            corrected_str[i] = old_str[i]
-            
-    corrected_val = float("".join(corrected_str))
-    
-    if corrected_val >= last_known_reading:
-        print(f"  [Corrected] Replaced leading digits to get {corrected_val}")
-        return corrected_val
-    else:
-        print(f"  [Failed] Could not confidently correct. Returning original.")
-        return new_val
-
 # --- 5. The Core Extraction Pipeline ---
 def extract_reading(image_path):
     pil_image = Image.open(image_path).convert('RGB')
@@ -188,11 +151,9 @@ def process_directory(conn):
     cursor = conn.cursor()
     files = sorted(os.listdir(IMAGE_DIR))
     
-    last_state = "Enter" 
     # Get the absolute last reading from DB to initialize logic
     cursor.execute("SELECT reading FROM readings ORDER BY timestamp DESC LIMIT 1")
     row = cursor.fetchone()
-    last_known_reading = row[0] if row else None
 
     for filename in files:
         if filename.lower().endswith(('.png', '.jpg', '.jpeg', '.heic')):
@@ -202,7 +163,7 @@ def process_directory(conn):
             raw_reading, crop_img = extract_reading(filepath)
             
             if raw_reading is not None:
-                final_reading = resolve_reading(raw_reading, last_known_reading)
+                final_reading = float(raw_reading)
 
                 # If photo is taken between 4:00 AM and 12:59 PM -> Leave (Start Phantom Burn)
                 # Otherwise -> Enter (Start Active Burn)
@@ -224,8 +185,6 @@ def process_directory(conn):
                     )
                     conn.commit()
                     print(f"✅ {filename}: {final_reading} kWh ({current_state})")
-                    last_known_reading = final_reading
-                    last_state = current_state
                 except sqlite3.IntegrityError:
                     pass
             else:

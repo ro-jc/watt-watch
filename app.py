@@ -43,6 +43,16 @@ def load_data():
     
     return df
 
+def update_reading_in_db(row_id, new_value):
+    conn = sqlite3.connect("meter_data.db")
+    cursor = conn.cursor()
+    cursor.execute("UPDATE readings SET reading = ? WHERE id = ?", (new_value, row_id))
+    conn.commit()
+    conn.close()
+    
+    # This forces Streamlit to forget the old data and pull the fresh database
+    st.cache_data.clear()
+
 df = load_data()
 
 if df.empty or len(df) < 2:
@@ -191,17 +201,29 @@ with st.expander("Open Data Investigator"):
     else:
         for index, row in top_anomalies.iterrows():
             col_data, col_img = st.columns([1, 2])
-            
+
             with col_data:
                 st.markdown(f"**Date:** {row['timestamp'].strftime('%b %d, %Y - %I:%M %p')}")
                 st.markdown(f"**State:** {row['state']}")
-                st.markdown(f"**Reading:** `{row['reading']}` kWh")
                 
                 if row['burn_rate'] > 0:
                     st.error(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
                 else:
                     st.success(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
-                    
+
+                st.markdown("---")
+                # The Manual Override Form
+                new_reading = st.number_input(
+                    "Correct this reading:", 
+                    value=float(row['reading']), 
+                    format="%.1f",
+                    key=f"input_{row['id']}" # Unique key required for Streamlit loops
+                )
+                
+                if st.button("💾 Save Correction", key=f"btn_{row['id']}"):
+                    update_reading_in_db(row['id'], new_reading)
+                    st.rerun() # Instantly refreshes the whole page to redraw the charts
+            
             with col_img:
                 try:
                     # Construct the path to the crop folder

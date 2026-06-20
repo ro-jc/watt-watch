@@ -3,6 +3,7 @@ import pandas as pd
 import sqlite3
 import plotly.graph_objects as go
 import plotly.express as px
+import numpy as np
 
 st.set_page_config(page_title="Meter AI", layout="wide", initial_sidebar_state="expanded")
 
@@ -35,9 +36,13 @@ def load_data():
     # Calculate intervals and consumption
     df['kwh_diff'] = df['reading'].diff()
     df['hours_diff'] = df['timestamp'].diff().dt.total_seconds() / 3600
+
+    # Shift the state down by 1 so the interval matches the preceding timeframe
+    df['interval_state'] = df['state'].shift(1)
     
-    # Filter out any impossible negative jumps (CNN hallucinations) or 0-hour diffs
-    df = df[(df['kwh_diff'] >= 0) & (df['hours_diff'] > 0)].copy()
+    # KEEP all data (including negative AI hallucinations) to expose them for auditing.
+    # We only filter out 0-hour diffs to prevent divide-by-zero math errors.
+    df = df[df['hours_diff'] > 0].copy()
     
     df['burn_rate'] = df['kwh_diff'] / df['hours_diff'] 
     
@@ -46,11 +51,13 @@ def load_data():
 def update_reading_in_db(row_id, new_value):
     conn = sqlite3.connect("meter_data.db")
     cursor = conn.cursor()
-    cursor.execute("UPDATE readings SET reading = ? WHERE id = ?", (new_value, row_id))
+    
+    # Explicitly cast to Python float and int so SQLite matches the row correctly
+    cursor.execute("UPDATE readings SET reading = ? WHERE id = ?", (float(new_value), int(row_id)))
+    
     conn.commit()
     conn.close()
-    
-    # This forces Streamlit to forget the old data and pull the fresh database
+
     st.cache_data.clear()
 
 df = load_data()
@@ -62,16 +69,23 @@ if df.empty or len(df) < 2:
 # --- TOP ROW: Key Metrics ---
 col1, col2, col3, col4 = st.columns(4)
 
-total_consumed = df['kwh_diff'].sum()
+total_consumed = df['reading'].iloc[-1] - df['reading'].iloc[0]
 days_tracked = (df['timestamp'].max() - df['timestamp'].min()).total_seconds() / 86400
 days_tracked = max(days_tracked, 1) # Prevent divide by zero
 
-# Calculate active vs passive burn rates
-phantom_df = df[df['state'] == 'Leave'] 
-active_df = df[df['state'] == 'Enter']  
+# Calculate active vs passive burn rates using Weighted Averages (Total kWh / Total Hours)
+phantom_df = df[df['interval_state'] == 'Leave']
+active_df = df[df['interval_state'] == 'Enter']
 
-avg_phantom_rate = phantom_df['burn_rate'].mean() if not phantom_df.empty else 0
-avg_active_rate = active_df['burn_rate'].mean() if not active_df.empty else 0
+if not phantom_df.empty and phantom_df['hours_diff'].sum() > 0:
+    avg_phantom_rate = phantom_df['kwh_diff'].sum() / phantom_df['hours_diff'].sum()
+else:
+    avg_phantom_rate = 0
+
+if not active_df.empty and active_df['hours_diff'].sum() > 0:
+    avg_active_rate = active_df['kwh_diff'].sum() / active_df['hours_diff'].sum()
+else:
+    avg_active_rate = 0
 
 col1.metric("Total Tracked", f"{total_consumed:.1f} kWh")
 col2.metric("Daily Average", f"{(total_consumed / days_tracked):.1f} kWh/day")
@@ -99,41 +113,79 @@ with col_slider:
         label_visibility="collapsed"
     )
 
-# Filter data based on slider
-mask = (df['timestamp'] >= selected_range[0]) & (df['timestamp'] <= selected_range[1])
-filtered_df = df.loc[mask].copy()
+# --- BOUNDARY INTERPOLATION LOGIC ---
+# 1. Strip timezones from the Streamlit slider to ensure it matches the database
+start_dt = pd.to_datetime(selected_range[0]).tz_localize(None)
+end_dt = pd.to_datetime(selected_range[1]).tz_localize(None)
+
+# 2. Create blank rows for the exact slider boundaries
+boundaries = pd.DataFrame({
+    'timestamp': [start_dt, end_dt],
+    'reading': [np.nan, np.nan],
+    'state': ['Boundary', 'Boundary'],
+    'interval_state': ['Boundary', 'Boundary']
+})
+
+# 3. Combine with the FULL database so Pandas has the outer anchor points
+math_df = pd.concat([df, boundaries]).sort_values('timestamp').drop_duplicates(subset=['timestamp'], keep='first')
+
+# THE FIX: Temporarily set the timestamp as the true index so Pandas can do the time-math
+math_df = math_df.set_index('timestamp')
+
+# 4. Let Pandas natively interpolate the missing boundary readings 
+math_df['reading'] = math_df['reading'].interpolate(method='time')
+
+# Demote the index back to a standard column for the rest of our filters
+math_df = math_df.reset_index()
+
+# 5. Now chop off everything outside the slider
+mask = (math_df['timestamp'] >= start_dt) & (math_df['timestamp'] <= end_dt)
+filtered_df = math_df.loc[mask].copy().reset_index(drop=True)
+
+# 6. Safely calculate the localized differences
+filtered_df['kwh_diff'] = filtered_df['reading'].diff().fillna(0)
+filtered_df['hours_diff'] = filtered_df['timestamp'].diff().dt.total_seconds() / 3600
+filtered_df['burn_rate'] = filtered_df['kwh_diff'] / filtered_df['hours_diff']
 
 with col_stats:
     if len(filtered_df) > 1:
-        start_val = filtered_df['reading'].iloc[0]
-        end_val = filtered_df['reading'].iloc[-1]
-        diff = end_val - start_val
-        time_elapsed = (filtered_df['timestamp'].iloc[-1] - filtered_df['timestamp'].iloc[0]).total_seconds() / 3600
-        
+        diff = filtered_df['kwh_diff'].sum()
+        time_elapsed = filtered_df['hours_diff'].sum()
+
+        filt_phantom = filtered_df[filtered_df['interval_state'] == 'Leave']
+        filt_active = filtered_df[filtered_df['interval_state'] == 'Enter']
+
+        dyn_phantom_rate = (filt_phantom['kwh_diff'].sum() / filt_phantom['hours_diff'].sum()) if filt_phantom['hours_diff'].sum() > 0 else 0
+        dyn_active_rate = (filt_active['kwh_diff'].sum() / filt_active['hours_diff'].sum()) if filt_active['hours_diff'].sum() > 0 else 0
+
         st.info("**Range Analytics**")
         st.markdown(f"<h2 style='color:#1f77b4; margin-top:0;'>+ {diff:.1f} kWh</h2>", unsafe_allow_html=True)
+        
         if time_elapsed > 0:
             st.write(f"**Duration:** {time_elapsed:.1f} hours")
-            st.write(f"**Avg Rate:** {(diff/time_elapsed):.3f} kW/h")
+            st.write(f"**Overall Rate:** {(diff/time_elapsed):.3f} kW/h")
+            
+            st.divider()
+            
+            st.write(f"**Active (Home):** {dyn_active_rate:.3f} kW/h")
+            st.write(f"**Phantom (Away):** {dyn_phantom_rate:.3f} kW/h")
     else:
         st.write("Select a wider range.")
 
 if len(filtered_df) > 1:
     # Calculate cumulative sum starting from 0 for the selected timeframe
     filtered_df['session_cumsum'] = filtered_df['kwh_diff'].cumsum()
-    # Force the first point to be 0 for a clean chart origin
-    filtered_df.iloc[0, filtered_df.columns.get_loc('session_cumsum')] = 0
 
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         x=filtered_df['timestamp'], y=filtered_df['session_cumsum'],
-        mode='lines+markers', fill='tozeroy', 
-        line=dict(color='#1f77b4', width=3, shape='spline'), # Spline makes it smooth
+        mode='lines+markers', fill='tozeroy',
+        line=dict(color='#1f77b4', width=3, shape='linear'), # Forces straight lines, fixing the false dips
         marker=dict(size=6, color='#1f77b4'),
         fillcolor='rgba(31, 119, 180, 0.1)',
         name='Cumulative Burn',
         hovertemplate='<b>%{x|%b %d, %I:%M %p}</b><br>Total Burned: %{y:.1f} kWh<br>State: %{customdata}<extra></extra>',
-        customdata=filtered_df['state']
+        customdata=filtered_df['interval_state']
     ))
 
     fig.update_layout(
@@ -144,7 +196,7 @@ if len(filtered_df) > 1:
     )
     fig.update_xaxes(showgrid=True, gridwidth=1, gridcolor='rgba(128, 128, 128, 0.2)')
     fig.update_yaxes(showgrid=True, gridwidth=1, gridcolor='rgba(128, 128, 128, 0.2)')
-    
+
     col_slider.plotly_chart(fig, use_container_width=True)
 
 st.markdown("---")
@@ -189,47 +241,72 @@ st.markdown("Did the AI hallucinate a massive spike? Check the raw YOLO crops to
 
 # Create an expander so it doesn't clutter the main dashboard unless you need it
 with st.expander("Open Data Investigator"):
-    
-    # Sort by highest burn rate to float the most suspicious anomalies to the top
-    audit_df = df.sort_values(by='burn_rate', ascending=False).copy()
-    
-    # We don't want to load thousands of images at once, so we paginate or limit
+
+    # 1. Grab all impossible negative readings 
+    negative_anomalies = df[df['kwh_diff'] < 0].sort_values(by='kwh_diff', ascending=True)
+
+    # 2. Grab the highest positive spikes
+    positive_spikes = df[df['kwh_diff'] >= 0].sort_values(by='burn_rate', ascending=False)
+
+    # 3. Stack them together
+    audit_df = pd.concat([negative_anomalies, positive_spikes])
     top_anomalies = audit_df.head(10)
-    
+
     if 'image_file' not in top_anomalies.columns:
         st.warning("Image auditing requires the updated database schema. Please re-run process_meters.py.")
     else:
         for index, row in top_anomalies.iterrows():
-            col_data, col_img = st.columns([1, 2])
+            pos_idx = np.where(df['id'] == row['id'])[0][0]
+            has_prev = pos_idx > 0
+            prev_row = df.iloc[pos_idx - 1] if has_prev else None
 
-            with col_data:
-                st.markdown(f"**Date:** {row['timestamp'].strftime('%b %d, %Y - %I:%M %p')}")
-                st.markdown(f"**State:** {row['state']}")
-                
-                if row['burn_rate'] > 0:
-                    st.error(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
+            st.markdown(f"#### Incident Date: {row['timestamp'].strftime('%b %d, %Y - %I:%M %p')}")
+
+            if row['kwh_diff'] < 0:
+                st.error(f"🚨 **IMPOSSIBLE DROP:** {row['kwh_diff']:.1f} kWh")
+            elif row['burn_rate'] > 0:
+                st.warning(f"**High Burn Rate:** {row['burn_rate']:.2f} kW/h")
+            else:
+                st.success(f"**Normal Burn Rate:** {row['burn_rate']:.2f} kW/h")
+
+            # True side-by-side layout
+            col_prev, col_curr = st.columns(2)
+
+            with col_prev:
+                if has_prev:
+                    st.markdown(f"**Suspect #1: The Reading Before** ({prev_row['timestamp'].strftime('%I:%M %p')})")
+                    try:
+                        st.image(f"./meter_crops/{prev_row['image_file']}", use_container_width=True)
+                    except Exception:
+                        st.caption("Crop not found.")
+
+                    new_prev = st.number_input(
+                        "Correct Suspect #1:", 
+                        value=float(prev_row['reading']), 
+                        format="%.1f", 
+                        key=f"fix_prev_{int(prev_row['id'])}"
+                    )
+                    if st.button("💾 Save Suspect #1", key=f"btn_prev_{int(prev_row['id'])}"):
+                        update_reading_in_db(prev_row['id'], new_prev)
+                        st.rerun()
                 else:
-                    st.success(f"**Burn Rate:** {row['burn_rate']:.2f} kW/h")
+                    st.markdown("**Suspect #1:** No previous reading available.")
 
-                st.markdown("---")
-                # The Manual Override Form
-                new_reading = st.number_input(
-                    "Correct this reading:", 
-                    value=float(row['reading']), 
-                    format="%.1f",
-                    key=f"input_{row['id']}" # Unique key required for Streamlit loops
-                )
-                
-                if st.button("💾 Save Correction", key=f"btn_{row['id']}"):
-                    update_reading_in_db(row['id'], new_reading)
-                    st.rerun() # Instantly refreshes the whole page to redraw the charts
-            
-            with col_img:
+            with col_curr:
+                st.markdown(f"**Suspect #2: The Drop** ({row['timestamp'].strftime('%I:%M %p')})")
                 try:
-                    # Construct the path to the crop folder
-                    img_path = f"./meter_crops/{row['image_file']}"
-                    st.image(img_path, width=400)
-                except Exception as e:
-                    st.caption("Crop image not found on disk.")
-            
+                    st.image(f"./meter_crops/{row['image_file']}", use_container_width=True)
+                except Exception:
+                    st.caption("Crop not found.")
+
+                new_curr = st.number_input(
+                    "Correct Suspect #2:", 
+                    value=float(row['reading']), 
+                    format="%.1f", 
+                    key=f"input_{int(row['id'])}"
+                )
+                if st.button("💾 Save Suspect #2", key=f"btn_{int(row['id'])}"):
+                    update_reading_in_db(row['id'], new_curr)
+                    st.rerun()
+
             st.divider()

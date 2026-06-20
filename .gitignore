@@ -2,3 +2,4 @@ venv/
 *.db
 meter_photos/
 meter_crops/
+__pycache__/

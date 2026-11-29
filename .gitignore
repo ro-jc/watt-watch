@@ -1,5 +1,24 @@
+# Python & virtual environments
 venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local data, crops, datasets, and databases
 *.db
 meter_photos/
+meter_photos_converted/
 meter_crops/
-__pycache__/
+electricity_meter-2/
+cnn_dataset/
+
+# Training outputs and model weights
+runs/
+*.pth
+*.pt
+
+# Secrets & OAuth tokens
+.env
+credentials.json
+token.pickle

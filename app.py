@@ -5,6 +5,12 @@ import plotly.graph_objects as go
 import plotly.express as px
 import numpy as np
 
+import os
+from pathlib import Path
+
+DB_PATH = os.getenv("DB_PATH", "meter_data.db")
+CROPS_DIR = Path(os.getenv("CROPS_DIR", "./meter_crops"))
+
 st.set_page_config(page_title="Meter AI", layout="wide", initial_sidebar_state="expanded")
 
 # --- Custom CSS (Cleaned up for Dark Mode compatibility) ---
@@ -18,9 +24,9 @@ st.markdown("""
 st.title("⚡ Electricity Consumption Analytics")
 
 # --- Load and Clean Data ---
-@st.cache_data
+@st.cache_data(ttl=15)
 def load_data():
-    conn = sqlite3.connect("meter_data.db")
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     try:
         df = pd.read_sql_query("SELECT * FROM readings ORDER BY timestamp ASC", conn)
     except sqlite3.OperationalError:
@@ -49,7 +55,7 @@ def load_data():
     return df
 
 def update_reading_in_db(row_id, new_value):
-    conn = sqlite3.connect("meter_data.db")
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     cursor = conn.cursor()
     
     # Explicitly cast to Python float and int so SQLite matches the row correctly
@@ -275,10 +281,15 @@ with st.expander("Open Data Investigator"):
             with col_prev:
                 if has_prev:
                     st.markdown(f"**Suspect #1: The Reading Before** ({prev_row['timestamp'].strftime('%I:%M %p')})")
-                    try:
-                        st.image(f"./meter_crops/{prev_row['image_file']}", use_container_width=True)
-                    except Exception:
-                        st.caption("Crop not found.")
+                    img_name = prev_row.get("image_file")
+                    if pd.notna(img_name) and str(img_name).strip():
+                        crop_path = CROPS_DIR / str(img_name)
+                        if crop_path.exists():
+                            st.image(str(crop_path), use_container_width=True)
+                        else:
+                            st.caption("Crop not found.")
+                    else:
+                        st.caption("Logged via API (no image crop).")
 
                     new_prev = st.number_input(
                         "Correct Suspect #1:", 
@@ -294,10 +305,15 @@ with st.expander("Open Data Investigator"):
 
             with col_curr:
                 st.markdown(f"**Suspect #2: The Drop** ({row['timestamp'].strftime('%I:%M %p')})")
-                try:
-                    st.image(f"./meter_crops/{row['image_file']}", use_container_width=True)
-                except Exception:
-                    st.caption("Crop not found.")
+                img_name = row.get("image_file")
+                if pd.notna(img_name) and str(img_name).strip():
+                    crop_path = CROPS_DIR / str(img_name)
+                    if crop_path.exists():
+                        st.image(str(crop_path), use_container_width=True)
+                    else:
+                        st.caption("Crop not found.")
+                else:
+                    st.caption("Logged via API (no image crop).")
 
                 new_curr = st.number_input(
                     "Correct Suspect #2:", 

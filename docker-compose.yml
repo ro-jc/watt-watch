@@ -1,0 +1,31 @@
+services:
+  meter-api:
+    build: .
+    container_name: meter-api
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DB_PATH=/app/data/meter_data.db
+    volumes:
+      - ./data:/app/data
+
+  meter-web:
+    build: .
+    container_name: meter-web
+    command: streamlit run app.py --server.address=0.0.0.0 --server.port=8501
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      - DB_PATH=/app/data/meter_data.db
+      - CROPS_DIR=/app/data/meter_crops
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - meter-api

@@ -15,8 +15,6 @@ cnn_dataset/
 
 # Training outputs and model weights
 runs/
-*.pth
-*.pt
 
 # Secrets & OAuth tokens
 .env
